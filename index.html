@@ -1,0 +1,1036 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#ffffff">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="새로고침 적재">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="format-detection" content="telephone=no">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="icon" type="image/png" href="favicon.png">
+<link rel="manifest" href="manifest.webmanifest">
+<title>새로고침 적재</title>
+<link rel="stylesheet" href="audit.css">
+<!--
+  "새로고침 적재" 앱의 웹판 (아이폰용, 안드로이드에서도 동작) — 탭 두 개
+  · 스캔: 상품 DB 를 비춰 둔 구글 시트(SheetScanSource.kt 와 같은 시트)만 읽는다. 로그인 없음.
+    카메라가 계속 켜져 있고, 찍히면 상품명·옵션·로케이션을 크게 보여 준다.
+  · 재고실사: 앱 실사 탭과 같은 기능(적재존 실사·로케이션 실사). 5F 사번 로그인 → 5F DB. audit.js 참고.
+  · 인식: 안드로이드 크롬은 BarcodeDetector, 아이폰 사파리는 ZXing(같은 폴더 zxing-library-0.21.3.min.js).
+    ZXing 의 decodeFromVideoElement 계열은 이미 재생 중인 video 에서 'playing' 을 기다리다 멈출 수 있어서
+    쓰지 않는다. 화면 가운데 띠만 캔버스로 잘라 직접 디코드한다.
+-->
+<style>
+  :root{
+    --green:#137A65; --green-soft:#E0F2EC; --orange:#D65B3F; --orange-soft:#FBE9E4;
+    --canvas:#F3F6F4; --ink:#1A1C1B; --sub:#6F7975; --line:#D9DEDB; --red:#B42318; --white:#fff;
+  }
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  button,input{font-family:inherit}
+  html,body{margin:0;background:var(--canvas);color:var(--ink);
+    font-family:-apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo","Noto Sans KR","Malgun Gothic",sans-serif}
+  body{min-height:100vh;padding-bottom:env(safe-area-inset-bottom)}
+  header{position:sticky;top:0;z-index:5;background:var(--white);box-shadow:0 1px 0 var(--line);
+    padding:env(safe-area-inset-top) 20px 0;}
+  header .bar{height:58px;display:flex;align-items:center;gap:9px;font-size:21px;font-weight:700}
+  header svg{flex:none}
+  main{max-width:560px;margin:0 auto;padding:16px;display:flex;flex-direction:column;gap:14px}
+
+  /* 카메라는 화면 높이에 맞춘다 — 작은 아이폰에서도 결과(로케이션)가 카메라에 밀려 화면 밖으로 나가지 않게 (2026-11-30) */
+  .cam{position:relative;height:clamp(150px,32dvh,250px);border-radius:14px;overflow:hidden;background:#000}
+  .cam video{width:100%;height:100%;object-fit:cover;display:block}
+  /* '조금 더 가까이' 안내 — 가운데 선 바로 위 (2026-12-14) */
+  .cam .camhint{position:absolute;left:50%;top:calc(50% - 34px);transform:translateX(-50%);background:rgba(0,0,0,.62);color:#FFE08A;
+    font-size:13px;font-weight:600;padding:4px 10px;border-radius:8px;white-space:nowrap;pointer-events:none;z-index:2}
+  .cam .scanline{position:absolute;left:9%;right:9%;top:50%;height:2px;margin-top:-1px;background:#E24B4A;
+    box-shadow:0 0 6px rgba(226,75,74,.8)}
+  .cam .torch{position:absolute;right:6px;bottom:6px;background:rgba(0,0,0,.35);color:#fff;border:0;
+    border-radius:8px;padding:8px 12px;font-size:15px}
+  .cam .overlay{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;
+    gap:12px;padding:20px;text-align:center;color:#fff;background:rgba(0,0,0,.72);font-size:15px;line-height:1.45}
+  .cam .overlay #camMsg{white-space:pre-line}
+  .cam .overlay button{background:var(--green);color:#fff;border:0;border-radius:12px;padding:13px 22px;
+    font-size:17px;font-weight:700}
+  [hidden]{display:none!important}
+
+  .result{background:var(--white);border:1px solid var(--line);border-radius:14px;min-height:210px;
+    padding:20px 16px;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center}
+  .result .idle{color:var(--sub);font-size:17px}
+  .result .name{font-size:24px;line-height:30px;font-weight:700;word-break:keep-all;overflow-wrap:anywhere}
+  .result .option{margin-top:4px;font-size:20px;line-height:26px;font-weight:500;color:var(--sub);overflow-wrap:anywhere}
+  .result .loc{margin-top:16px;width:100%;border-radius:12px;padding:12px 10px;background:var(--green-soft);color:var(--green)}
+  .result .loc .lbl{font-size:13px;font-weight:600}
+  /* 로케이션은 길어도 한 줄 — 글자 수(--n)에 맞춰 줄인다. 두 줄로 쪼개지면 아래 줄이 화면 밖으로 밀린다 (2026-11-30) */
+  .result .loc .val{font-size:clamp(24px,calc((min(100vw,560px) - 86px) / var(--n,6) / .58),46px);line-height:1.13;font-weight:800;overflow-wrap:anywhere}
+  .result .loc.none{background:var(--orange-soft);color:var(--orange)}
+  .result .loc.none .val{font-size:26px;line-height:34px;font-weight:700}
+  .result .code{margin-top:10px;font:700 17px ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--ink)}
+  /* 낮은 화면(작은 아이폰 사파리) — 카메라를 켠 채 상품명 3줄이어도 로케이션·바코드까지 한 화면에 */
+  @media (max-height:640px){
+    #scanTab{padding:12px 16px;gap:10px}
+    .result{min-height:170px;padding:12px 14px}
+    .result .name{font-size:20px;line-height:25px}
+    .result .option{margin-top:2px;font-size:17px;line-height:22px}
+    .result .loc{margin-top:8px;padding:7px 10px}
+    .result .code{margin-top:6px}
+  }
+  .result .bad{font-size:22px;font-weight:700;color:var(--red)}
+  .result .err{font-size:17px;font-weight:600;color:var(--red)}
+  .spinner{width:30px;height:30px;border:3px solid var(--green-soft);border-top-color:var(--green);border-radius:50%;
+    animation:spin .8s linear infinite}
+  .spinner.small{width:15px;height:15px;border-width:2px}
+  @keyframes spin{to{transform:rotate(360deg)}}
+
+  form.manual{display:flex;align-items:center;border:1px solid #8a948f;border-radius:6px;background:var(--canvas);padding:0 4px 0 14px}
+  form.manual input{flex:1;min-width:0;height:56px;border:0;background:transparent;font-size:16px;color:var(--ink);outline:none}
+  form.manual button{background:none;border:0;color:var(--green);font-size:16px;font-weight:600;padding:12px}
+
+  .dbinfo{border:0;background:none;width:100%;padding:8px 0;display:flex;flex-direction:column;align-items:center;gap:2px;color:var(--sub)}
+  .dbinfo .row{display:flex;align-items:center;gap:7px;font-size:13px}
+  .dbinfo .when{font-size:14px;font-weight:700;color:var(--ink)}
+  .dbinfo .when.unknown{color:var(--orange)}
+  .dbinfo .synced{font-size:11px}
+  .foot{text-align:center;font-size:11px;color:var(--sub);padding-bottom:12px}
+</style>
+</head>
+<body>
+<!-- 머리 — 앱(MainActivity)과 같다: 왼쪽 위 상자 아이콘 ▾ 를 누르면 '작업 선택' 메뉴, 제목 옆에 지금 작업, 오른쪽에 작업자 이름 -->
+<header><div class="bar">
+  <div class="menu-wrap">
+    <button class="menu-btn" id="menuBtn" type="button" aria-label="메뉴" aria-haspopup="true" aria-expanded="false">
+      <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#137A65" stroke-width="2" aria-hidden="true">
+        <rect x="3" y="4" width="18" height="5" rx="1"/><path d="M5 9v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9"/><path d="M10 13h4"/>
+      </svg>
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="#6F7975" aria-hidden="true"><path d="M7 10l5 5 5-5z"/></svg>
+    </button>
+    <div class="menu" id="menu" role="menu" hidden>
+      <div class="menu-t">작업 선택</div>
+      <button type="button" class="menu-i" data-tab="scan" role="menuitem">
+        <span class="tile"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <path d="M3 8V5a2 2 0 0 1 2-2h3M16 3h3a2 2 0 0 1 2 2v3M21 16v3a2 2 0 0 1-2 2h-3M8 21H5a2 2 0 0 1-2-2v-3M7 12h10"/></svg></span>
+        <span class="txt"><b>스캔</b><small>바코드로 상품·위치 조회</small></span>
+        <svg class="chk" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#137A65" stroke-width="2.5" aria-hidden="true"><path d="M5 12l5 5L20 7"/></svg>
+      </button>
+      <button type="button" class="menu-i" data-tab="audit" role="menuitem">
+        <span class="tile"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="5" y="4" width="14" height="17" rx="2"/><path d="M9 4V3h6v1M9 13l2 2 4-4"/></svg></span>
+        <span class="txt"><b>실사</b><small>적재존 · 로케이션 재고 실사</small></span>
+        <svg class="chk" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#137A65" stroke-width="2.5" aria-hidden="true"><path d="M5 12l5 5L20 7"/></svg>
+      </button>
+      <!-- 실사 화면 스타일 — 실사 탭에서만 보인다. 바꿔도 세던 데이터는 그대로, 마지막 선택을 기억 -->
+      <div id="designMenu" hidden>
+        <div class="menu-t menu-sep">실사 화면 스타일</div>
+        <button type="button" class="menu-i menu-d" data-design="A" role="menuitemradio">
+          <span class="tile"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <rect x="4" y="4" width="16" height="6" rx="1.5"/><rect x="4" y="14" width="16" height="6" rx="1.5"/></svg></span>
+          <span class="txt"><b>스타일 A</b><small>카드형 + 필터 · 정보 확인</small></span>
+          <svg class="chk" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#244A78" stroke-width="2.5" aria-hidden="true"><path d="M5 12l5 5L20 7"/></svg>
+        </button>
+        <button type="button" class="menu-i menu-d" data-design="B" role="menuitemradio">
+          <span class="tile"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <path d="M4 6h16M4 11h16M4 16h9"/><circle cx="18" cy="18" r="3"/></svg></span>
+          <span class="txt"><b>스타일 B</b><small>간결한 목록 + 빠른 액션 · 현장 속도</small></span>
+          <svg class="chk" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#244A78" stroke-width="2.5" aria-hidden="true"><path d="M5 12l5 5L20 7"/></svg>
+        </button>
+        <!-- 카메라 스캔 방식 (떼었다 다시 대기 / 연속+딜레이) — 누구나 볼 수 있고, 저장은 5F 설정 비밀번호 -->
+        <div class="menu-t menu-sep">카메라 스캔</div>
+        <button type="button" class="menu-i" id="scanSetBtn" role="menuitem">
+          <span class="tile"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 2.5M9 2h6"/></svg></span>
+          <span class="txt"><b>스캔 방식 (관리자)</b><small id="scanSetSub">떼었다 다시 대기 (기존)</small></span>
+        </button>
+      </div>
+      <!-- 어느 후면 카메라로 찍을지 — 아이폰은 카메라가 여럿이라 잘 안 읽히면 바꿔 본다. 이 폰에만 기억 (2026-12-15) -->
+      <div class="menu-t menu-sep">카메라</div>
+      <button type="button" class="menu-i" id="camPickBtn" role="menuitem">
+        <span class="tile"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M4 8h3l2-3h6l2 3h3a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1z"/><circle cx="12" cy="13" r="3.5"/></svg></span>
+        <span class="txt"><b>카메라 고르기</b><small id="camPickSub">자동</small></span>
+      </button>
+    </div>
+  </div>
+  <span class="title">새로고침 적재</span>
+  <span class="mode-chip" id="modeChip">스캔</span>
+  <button class="who" id="who" type="button" hidden></button>
+</div></header>
+
+<main id="scanTab">
+  <div id="scanCamSlot"><section class="cam" id="cam">
+    <video id="video" playsinline muted autoplay></video>
+    <div class="scanline"></div>
+    <!-- 판 번호·실제 카메라 크기 — 폰이 새 판을 받았는지, 해상도가 모자란지 현장에서 바로 보게 (2026-11-30) -->
+    <div id="camInfo" style="position:absolute;left:6px;top:4px;font-size:10px;color:#fff;background:rgba(0,0,0,.45);padding:1px 6px;border-radius:6px;pointer-events:none"></div>
+    <div class="camhint" id="camHint" hidden></div>
+    <button class="torch" id="torch" type="button" hidden>플래시 켜기</button>
+    <div class="chips" id="camChips" hidden>
+      <button type="button" id="chipBig">창 크게</button>
+      <button type="button" id="chipTorch" hidden>플래시 켜기</button>
+      <button type="button" id="chipOff">카메라 끄기</button>
+    </div>
+    <div class="overlay" id="camOverlay">
+      <div id="camMsg">카메라를 켜는 중…</div>
+      <button id="camStart" type="button" hidden>카메라 켜기</button>
+    </div>
+  </section></div>
+
+  <section class="result" id="result" aria-live="polite">
+    <div class="idle">상품 바코드를 카메라에 비춰 주세요.</div>
+  </section>
+
+  <form class="manual" id="manual" autocomplete="off">
+    <input id="manualInput" type="text" inputmode="text" enterkeyhint="search" autocapitalize="characters"
+           spellcheck="false" placeholder="바코드 직접 입력 / 외장 스캐너">
+    <button type="submit">조회</button>
+  </form>
+
+  <button class="dbinfo" id="dbinfo" type="button" aria-label="DB 최신화 시각 다시 확인">
+    <span class="row"><span id="dbIcon">↻</span><span>DB 최신화</span><span class="when unknown" id="dbWhen">확인되지 않음</span></span>
+    <span class="synced" id="dbSynced" hidden></span>
+  </button>
+
+  <div class="foot">웹 버전 1216a · 사파리 공유 버튼 → "홈 화면에 추가"를 하면 앱처럼 열립니다</div>
+</main>
+
+<main id="auditTab" hidden></main>
+
+<script src="zxing-library-0.21.3.min.js" defer></script>
+<script src="audit.js"></script>
+<script>
+'use strict';
+// ── 설정 (앱 SheetScanSource.kt · MainViewModel.kt 와 같은 값) ──
+const SHEET_ID = '1UsKJ8SALhyJkHBLBDY6B2ZvADWaKnkvYqGH1VG24Lz4';
+const SAME_CODE_GAP_MS = 3000;   // 같은 바코드를 계속 비추고 있을 때 다시 읽는 간격
+const OTHER_CODE_GAP_MS = 800;   // 다른 바코드로 바꿨을 때
+const SCAN_INTERVAL_MS = 150;
+const CACHE_MS = 10 * 60 * 1000, CACHE_MAX = 300;
+const TIMEOUT_MS = 8000;
+
+const $ = id => document.getElementById(id);
+const video = $('video'), resultEl = $('result');
+
+// ── 시트 조회 ──
+function parseCsv(text){
+  const rows=[]; let row=[], cell='', quoted=false;
+  for(let i=0;i<text.length;i++){
+    const c=text[i];
+    if(quoted){
+      if(c!=='"') cell+=c;
+      else if(text[i+1]==='"'){ cell+='"'; i++; }
+      else quoted=false;
+    } else if(c==='"') quoted=true;
+    else if(c===','){ row.push(cell); cell=''; }
+    else if(c==='\n'){ row.push(cell); cell=''; rows.push(row); row=[]; }
+    else if(c!=='\r') cell+=c;
+  }
+  if(cell!==''||row.length){ row.push(cell); rows.push(row); }
+  return rows;
+}
+
+async function query(sheet, tq, headers){
+  const url=`https://docs.google.com/spreadsheets/d/${SHEET_ID}/gviz/tq?tqx=out:csv&sheet=${encodeURIComponent(sheet)}&headers=${headers}&tq=${encodeURIComponent(tq)}`;
+  const ctrl=new AbortController(); const timer=setTimeout(()=>ctrl.abort(),TIMEOUT_MS);
+  let text;
+  try{
+    const res=await fetch(url,{signal:ctrl.signal,cache:'no-store'});
+    if(!res.ok) throw new Error(`시트를 읽지 못했습니다 (${res.status})`);
+    text=await res.text();
+  }catch(e){
+    if(e.message&&e.message.startsWith('시트를')) throw e;
+    throw new Error('시트에 연결하지 못했습니다. 네트워크를 확인해 주세요.');
+  }finally{ clearTimeout(timer); }
+  const head=text.trimStart();
+  if(head.startsWith('<')||head.startsWith('{')) throw new Error('스캔용 시트를 읽을 수 없습니다. 공유 설정과 탭 이름을 확인해 주세요.');
+  const rows=parseCsv(text);
+  return headers>0 ? rows.slice(headers) : rows;
+}
+const cell=(r,i)=>((r&&r[i])||'').trim();
+
+async function lookup(barcode){
+  const code=barcode.replace(/'/g,'').replace(/\\/g,'');
+  // 상품코드로도 본다 — 바코드를 재등록한 상품은 박스에 찍힌 값이 상품코드일 수 있다
+  const rows=await query('DB',`select A,B,C,D,E where A = '${code}' or B = '${code}' limit 5`,1);
+  const hit=rows.find(r=>cell(r,0)===code)||rows.find(r=>cell(r,1)===code);
+  if(!hit) return null;
+  return {barcode:cell(hit,0)||code, name:cell(hit,2), option:cell(hit,3), location:cell(hit,4)};
+}
+
+// 통합바코드(박스코드+바코드+수량)를 찍어도 가운데 바코드만 쓴다
+function parseScan(raw){
+  const cleaned=raw.trim();
+  const parts=cleaned.split(/\s*[+|,;\t]\s*/).filter(Boolean);
+  const qty=parseInt(parts[2],10);
+  if(parts.length===3&&parts[0]&&parts[1]&&qty>0&&String(qty)===parts[2]) return parts[1].toUpperCase();
+  return cleaned.toUpperCase();
+}
+
+// ── 결과 화면 ──
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+// 글자 폭 어림 — 한글은 영문·숫자의 1.8배. 로케이션 글자 크기를 정할 때 쓴다
+const textUnits=s=>Math.max(1,Array.from(String(s||'')).reduce((n,c)=>n+(c>'ᄀ'?1.8:1),0));
+function render(state){
+  let h='';
+  switch(state.kind){
+    case 'idle': h='<div class="idle">상품 바코드를 카메라에 비춰 주세요.</div>'; break;
+    case 'loading': h=`<div class="spinner"></div><div class="code" style="margin-top:12px">${esc(state.code)}</div>`; break;
+    case 'found': {
+      const p=state.product, none=!p.location;
+      h=`<div class="name">${esc(p.name||'상품명 없음')}</div>`+
+        (p.option?`<div class="option">${esc(p.option)}</div>`:'')+
+        `<div class="loc${none?' none':''}"><div class="lbl">로케이션</div><div class="val" style="--n:${textUnits(p.location)}">${none?'지정되지 않음':esc(p.location)}</div></div>`+
+        `<div class="code">${esc(p.barcode)}</div>`;
+      break;
+    }
+    case 'notfound': h=`<div class="bad">일치하는 바코드가 없습니다.</div><div class="code">${esc(state.code)}</div>`; break;
+    case 'error': h=`<div class="err">${esc(state.message)}</div><div class="code">${esc(state.code)}</div>`; break;
+  }
+  resultEl.innerHTML=h;
+}
+
+// 같은 상품을 다시 찍으면 시트에 묻지 않는다. null(없는 바코드)도 기억한다
+const cache=new Map();
+let lookupSeq=0;
+async function scanLookup(raw){
+  const code=parseScan(raw||'');
+  if(!code) return;
+  const hit=cache.get(code);
+  if(hit&&Date.now()-hit.at<CACHE_MS){
+    render(hit.product?{kind:'found',product:hit.product}:{kind:'notfound',code});
+    return;
+  }
+  const seq=++lookupSeq;
+  render({kind:'loading',code});
+  try{
+    const product=await lookup(code);
+    cache.delete(code); cache.set(code,{product,at:Date.now()});
+    if(cache.size>CACHE_MAX) cache.delete(cache.keys().next().value);
+    if(seq===lookupSeq) render(product?{kind:'found',product}:{kind:'notfound',code});
+  }catch(e){
+    if(seq===lookupSeq) render({kind:'error',code,message:e.message||'조회에 실패했습니다.'});
+  }
+}
+
+// ── DB 최신화 시각 (INFO 탭: B1 DB 최신화, B2 시트 반영) ──
+let checkingDb=false, curDbAt='';
+function showDbInfo(dbAt,syncedAt){
+  curDbAt=dbAt||'';
+  const w=$('dbWhen');
+  w.textContent=dbAt||'확인되지 않음'; w.classList.toggle('unknown',!dbAt);
+  $('dbSynced').hidden=!syncedAt; $('dbSynced').textContent=syncedAt?`시트 반영 ${syncedAt}`:'';
+}
+async function refreshDbInfo(){
+  if(checkingDb) return;
+  checkingDb=true; $('dbIcon').outerHTML='<span id="dbIcon" class="spinner small"></span>';
+  try{
+    const rows=await query('INFO','select A,B limit 2',0);
+    const dbAt=cell(rows[0],1), syncedAt=cell(rows[1],1);
+    let prevSync=''; try{ prevSync=localStorage.getItem('sheet_synced_at')||''; }catch(e){}
+    if(syncedAt!==prevSync) cache.clear();   // 시트가 새로 반영됐으면 기억해 둔 로케이션은 옛날 값일 수 있다
+    try{ localStorage.setItem('db_updated_at',dbAt); localStorage.setItem('sheet_synced_at',syncedAt); }catch(e){}
+    showDbInfo(dbAt,syncedAt);
+  }catch(e){ /* 표시는 이전 값을 그대로 둔다 */ }
+  finally{ checkingDb=false; $('dbIcon').outerHTML='<span id="dbIcon">↻</span>'; }
+}
+
+// ── 확인음 ── 아이폰은 사용자가 한 번 화면을 눌러야 소리가 난다(그 전에는 진동·소리 없이 결과만)
+let audioCtx=null, beepBuf=null;
+function unlockAudio(){
+  try{
+    if(navigator.audioSession) navigator.audioSession.type='transient';   // 무음 스위치 상태에서도 짧게 울리도록 (지원 기기만)
+  }catch(e){}
+  try{
+    if(!audioCtx){
+      const AC=window.AudioContext||window.webkitAudioContext; if(!AC) return;
+      audioCtx=new AC();
+      fetch('beep.mp3').then(r=>r.arrayBuffer()).then(b=>new Promise((ok,no)=>audioCtx.decodeAudioData(b,ok,no))).then(buf=>{beepBuf=buf;}).catch(()=>{});
+    }
+    if(audioCtx.state==='suspended') audioCtx.resume();
+    // 아이폰은 기기 음성(speechSynthesis)도 사용자가 누른 순간에 한 번 말해 둬야 나중에 말한다
+    if(!unlockAudio.tts&&window.speechSynthesis){ unlockAudio.tts=true; const u=new SpeechSynthesisUtterance(' '); u.volume=0; speechSynthesis.speak(u); }
+    if(window.Audit&&tab==='audit') Audit.audioUnlocked();
+  }catch(e){}
+}
+['touchend','click','keydown'].forEach(ev=>document.addEventListener(ev,unlockAudio,{passive:true}));
+function beep(){
+  if(navigator.vibrate) try{ navigator.vibrate(40); }catch(e){}
+  if(!audioCtx||audioCtx.state!=='running') return;
+  try{
+    if(beepBuf){ const s=audioCtx.createBufferSource(); s.buffer=beepBuf; s.connect(audioCtx.destination); s.start(); return; }
+    const o=audioCtx.createOscillator(), g=audioCtx.createGain();
+    o.frequency.value=2200; g.gain.value=0.25; o.connect(g); g.connect(audioCtx.destination);
+    o.start(); o.stop(audioCtx.currentTime+0.15);
+  }catch(e){}
+}
+
+// ── 탭 (스캔 · 재고실사) — 카메라 하나를 두 탭이 번갈아 쓴다 ──
+// 스캔: 늘 켜 둔다. 같은 바코드는 3초마다 다시 읽는다
+// 재고실사: '카메라 켜기'를 눌러야 켠다(앱과 같게). 같은 바코드는 대고 있는 동안 한 번만 —
+//           화면에서 0.8초 넘게 떼었다가 다시 대야 1개 더 (앱 BarcodeCameraView releaseGapMs)
+//           관리자가 '연속 스캔 + 딜레이'를 고르면 아래 tickDelay 로 (2026-12-09)
+const MODES={
+  scan:{same:SAME_CODE_GAP_MS,other:OTHER_CODE_GAP_MS,release:0,onCode:c=>scanLookup(c)},
+  audit:{same:500,other:600,release:800,onCode:c=>Audit.onCode(c)},
+};
+let tab=(()=>{ try{ return localStorage.getItem('web_tab')==='audit'?'audit':'scan'; }catch(e){ return 'scan'; } })();
+const camOn={scan:true,audit:false};
+const wantCam=()=>!document.hidden&&camOn[tab]&&!(tab==='audit'&&Audit.needsLogin());
+
+// ── 카메라 · 인식 ──
+let stream=null, running=false, loopTimer=null, detector=null, zx=null, torchOn=false, zxTurn=0;
+const WEB_BUILD='1216a';   // 화면 아래·카메라 왼쪽 위에 보인다 — 폰이 새 판을 받았는지 확인용, 고칠 때마다 올린다
+let lastCode='', lastAt=0; const seenAt=new Map();
+const detCanvas=document.createElement('canvas');   // 크롬 인식기에 보이는 곳만 잘라 넘긴다 (오래된 폰 속도)
+const detCtx=detCanvas.getContext('2d',{willReadFrequently:true});
+let tickMs=0, tickN=0;   // 한 틱 인식 시간(평균) — 느린 폰 판단·카메라 왼쪽 위 표시용
+
+function overlay(msg,showButton){
+  $('camOverlay').hidden=!msg; $('camMsg').textContent=msg||''; $('camStart').hidden=!showButton;
+}
+function camOffOverlay(){ overlay(tab==='audit'?'카메라를 켜 두면 위치·상품 바코드를 계속 읽습니다.\n외장 스캐너나 아래 칸 직접 입력도 됩니다.':'카메라가 꺼져 있습니다.',true); }
+
+// ── 적재존 실사: 짧은 수량·상품코드만 잡히면 잠깐 기다린다 (2026-12-11) ──
+// 라벨에 수량·상품코드·통합바코드가 같이 있다. 짧은 바코드가 먼저 잡혀 바로 넘기면 "상품코드·수량 바코드입니다" 안내만 뜨고
+// 그 사이 통합바코드를 놓친다. 적재존 실사 중에는 짧은 것만 0.9초 넘게 계속 보일 때만 넘긴다 (그 사이 여러 방향을 돌려 본다).
+const SHORT_RE=/^(\d{1,4}|S\d{5,7})$/i;
+let shortSince=0;
+function passShort(code){
+  const c=String(code||'').trim();
+  if(c.includes('+')){ shortSince=0; return true; }
+  if(!(tab==='audit'&&window.Audit&&Audit.ghostOpen&&Audit.ghostOpen()&&SHORT_RE.test(c))) return true;
+  const now=Date.now();
+  if(!shortSince||now-shortSince>3000) shortSince=now;   // 새로 대기 시작 (오래 전 것은 잊는다)
+  if(now-shortSince<900) return false;
+  shortSince=0; return true;
+}
+
+function onDecoded(raw){
+  const code=(raw||'').trim(); if(!code) return;
+  if(!passShort(code)) return;
+  const m=MODES[tab], now=Date.now();
+  const prevSeen=seenAt.get(code)||0; seenAt.set(code,now); if(seenAt.size>200) seenAt.clear();
+  // 느린 폰은 한 틱에 0.3초를 넘기기도 한다 — 대고 있는데 한두 틱 놓친 것을 '떼었다 다시 댐'으로 보면 두 번 센다.
+  // 떼었다 판정은 적어도 세 틱 시간만큼은 안 보였어야 한다 (2026-12-11)
+  const release=Math.max(m.release,tickMs*3);
+  const ok=code===lastCode
+    ? (m.release>0 ? (now-prevSeen>=release&&now-lastAt>=m.same) : now-lastAt>=m.same)
+    : now-lastAt>=m.other;
+  if(!ok) return;
+  lastCode=code; lastAt=now;
+  beep(); m.onCode(code);
+}
+
+// ── 연속 스캔 + 딜레이 (실사 탭, 관리자가 고르면 — audit.js scanSetting, 2026-12-09) ──
+// 같은 라벨이 세로로 줄지어 있으면 위로 올리는 동안 바코드가 계속 보여서 '떼었다 다시 대기'로는 두 번째부터 안 읽혔다.
+// 이 방식은 계속 보여도 delayMs 마다 1개. 한 화면에 여럿 보이면 '+' 통합바코드 → 빨간 선(화면 가운데)에 가까운 것.
+const delayMode=()=>tab==='audit'&&window.Audit&&Audit.scanSetting().mode==='delay';
+// 바코드 가운데가 화면 가운데에서 얼마나 먼가 (0 = 한가운데). 라벨이 세로로 쌓이므로 위아래를 더 무겁게 본다
+const centerD=(cx,cy,vw,vh)=>Math.abs(cy/vh-0.5)+0.25*Math.abs(cx/vw-0.5);
+function onDecodedDelay(cands){
+  const list=cands.map(c=>({code:String(c.code||'').trim(),d:c.d})).filter(c=>c.code);
+  if(!list.length) return;
+  const uni=list.filter(c=>c.code.includes('+'));
+  const pick=(uni.length?uni:list).sort((a,b)=>a.d-b.d)[0];
+  if(!passShort(pick.code)) return;
+  const now=Date.now();
+  if(now-lastAt<Audit.scanSetting().delayMs) return;
+  lastCode=pick.code; lastAt=now;
+  beep(); MODES[tab].onCode(pick.code);
+}
+
+async function makeDetector(){
+  if(!('BarcodeDetector' in window)) return null;
+  try{
+    const want=['code_128','code_39','code_93','codabar','ean_13','ean_8','itf','upc_a','upc_e','qr_code','data_matrix'];
+    const ok=await window.BarcodeDetector.getSupportedFormats();
+    const formats=want.filter(f=>ok.includes(f));
+    return formats.length?new window.BarcodeDetector({formats}):null;
+  }catch(e){ return null; }
+}
+
+// ── 보조 인식기: zxing-cpp (WASM) — 앱(0.3.28)과 같은 인식기 (2026-12-14) ──
+// ZXing-JS 보다 빠르고(긴 통합바코드 한 장 10ms 남짓) 엄격하다. 한 장에 보이는 바코드를 모두 돌려 준다.
+// 못 불러오면(아주 오래된 브라우저) zw 는 null 그대로 — 그때는 예전 ZXing-JS 로 읽는다.
+// Code39 확장 모드는 끈다 — 켜면 '+A' 같은 글자를 소문자로 바꿔 통합바코드의 '+' 가 사라질 수 있다.
+let zw=null, zwLoading=null;
+// returnErrors: 읽다 깨진 긴 바코드도 받아 '작게 보임' 신호로 쓴다 (값으로는 안 씀)
+const ZW_OPTS={formats:['Code128','Code39','Code93','Codabar','EAN13','EAN8','ITF','UPCA','UPCE'],tryHarder:true,tryRotate:false,tryInvert:false,
+  textMode:'Plain',tryCode39ExtendedMode:false,maxNumberOfSymbols:4,returnErrors:true};
+function loadZw(){
+  if(zwLoading) return zwLoading;
+  zwLoading=(async()=>{
+    try{
+      if(!window.ZXingWASM) await new Promise((res,rej)=>{ const sc=document.createElement('script'); sc.src='zxing-reader-3.1.8.js'; sc.onload=res; sc.onerror=rej; document.head.appendChild(sc); });
+      // .wasm 은 이 페이지 옆에 둔 것을 쓴다 (기본값은 외부 CDN)
+      await window.ZXingWASM.prepareZXingModule({overrides:{locateFile:(path,prefix)=>path.endsWith('.wasm')?new URL('zxing_reader.wasm',location.href).href:prefix+path},fireImmediately:true});
+      zw=window.ZXingWASM; camInfo();
+    }catch(e){ zw=null; }
+    return zw;
+  })();
+  return zwLoading;
+}
+const zxReady=()=>!!(zw||zx);
+
+function makeZx(){
+  const Z=window.ZXing; if(!Z) return null;
+  const hints=new Map();
+  const F=Z.BarcodeFormat;
+  hints.set(Z.DecodeHintType.POSSIBLE_FORMATS,[F.CODE_128,F.CODE_39,F.CODE_93,F.CODABAR,F.EAN_13,F.EAN_8,F.ITF,F.UPC_A,F.UPC_E,F.QR_CODE,F.DATA_MATRIX]);
+  const reader=new Z.MultiFormatReader(); reader.setHints(hints);
+  return reader;
+}
+
+// ── 인식할 영역 = 카메라 창에 보이는 곳 (+여유) ──
+// video 는 object-fit:cover 라 창 밖은 잘려 안 보인다. 실사 화면 창은 가로로 넓고 낮아서(110~200px)
+// 1440×2560 전체를 매번 보면 오래된 폰은 한 틱이 한참 걸린다. 보이는 곳 둘레만 잘라 본다 —
+// 자르기만 하고 줄이지 않으므로 바코드 한 칸의 픽셀 수는 그대로다 (2026-12-11)
+function visRegion(){
+  const vw=video.videoWidth, vh=video.videoHeight;
+  const cw=video.clientWidth, ch=video.clientHeight;
+  if(!vw||!vh) return null;
+  if(!cw||!ch) return {x:0,y:0,w:vw,h:vh,full:true};
+  const sc=Math.max(cw/vw,ch/vh)*viewZoom;   // 화면만 키워 보여 주면(아래 setViewZoom) 보이는 곳이 그만큼 좁다
+  const w=Math.min(vw,Math.round(cw/sc*1.15)), h=Math.min(vh,Math.round(ch/sc*1.35));
+  return {x:Math.round((vw-w)/2),y:Math.round((vh-h)/2),w,h,full:w*h>=vw*vh*0.85};
+}
+
+// ── 확대를 못 하는 카메라(아이폰 사파리)는 화면만 1.5배로 키워 보여 준다 (2026-12-14 오후) ──
+// 현장: 갤럭시(앱, 1.4배)는 좋아졌는데 아이폰(웹판)은 많이 안 읽힌다. 아이폰 웹판은 1배라 같은 라벨을 창에 채우려면
+// 갤럭시보다 1.4배 가까이 대야 했다. 그런데 최근 아이폰 Pro 는 15cm 남짓보다 가까우면 초점을 못 잡는다(사파리에서는
+// 카메라 앱처럼 접사 렌즈로 바꾸지도, 확대도 못 한다) — 그래서 흐리게 찍혀 안 읽혔다(보내 준 화면도 가깝고 흐렸다).
+// 화면만 키워 보여 주면 작업자가 폰을 그만큼 떼고, 인식은 원본 화면에서 보이는 곳만 잘라 그대로 읽는다(칸 픽셀 수는 같다).
+const VIEW_ZOOM_NOCAM=1.5;
+let viewZoom=1;
+function setViewZoom(z){ viewZoom=z; video.style.transform=z>1?`scale(${z})`:''; }
+
+// 크롬 인식기에 넘길 것 — 보이는 곳이 화면 대부분이면 video 그대로, 아니면 잘라 낸 캔버스
+function detSource(){
+  const r=visRegion();
+  if(!r||r.full) return {src:video,r:{x:0,y:0,w:video.videoWidth||1,h:video.videoHeight||1}};
+  if(detCanvas.width!==r.w||detCanvas.height!==r.h){ detCanvas.width=r.w; detCanvas.height=r.h; }
+  detCtx.drawImage(video,r.x,r.y,r.w,r.h,0,0,r.w,r.h);
+  return {src:detCanvas,r};
+}
+
+// ── ZXing: 여러 방향으로 돌려 본다 (2026-12-11 적재존 재스캔) ──
+// ZXing 은 가로줄 한 줄씩 훑는다. 통합바코드는 233칸이라 길고 납작해서 5° 남짓만 기울어도 한 줄이 끝까지 못 가로지르고,
+// 세로로 붙은 라벨은 아예 못 읽었다 — 그러면 옆의 짧은 수량·상품코드 바코드만 잡혀 "수량 인식이 안 된다"로 보였다.
+// 보이는 곳을 0°·90° 와 5° 간격으로 기울여 돌려 보고, 마지막으로 읽힌 방향을 먼저 본다.
+// 가로줄로만 읽으므로 세로는 1/3 로 눌러 그린다 — 세 줄이 평균돼 잡티도 줄고 한 방향 비용이 1/3 이 된다.
+// 한 틱에 다 보면 오래된 폰이 버벅이므로 틱마다 몇 방향씩 돌아가며 본다 (폰을 대고 있는 1초 안에 전부 돈다).
+const ZX_ANGLES=[0,90,5,-5,85,95,10,-10,80,100];
+const ZX_SQUASH=3;
+let zxBest=0, zxCursor=0;
+// 크기마다 캔버스를 하나씩 둔다. 크기는 방향·카메라 창 크기(창 크게·탭·스타일)마다 달라서 계속 쌓일 수 있다 —
+// 아이폰 사파리는 한 페이지의 캔버스 메모리 합계에 상한이 있어 넘으면 새 캔버스가 빈 그림이 된다(인식이 통째로 멈춤).
+// 오래된 것부터 놓는다 (폭·높이 0 으로 — 사파리는 그래야 바로 돌려준다, 2026-12-15)
+const zxCanvases=new Map(), ZX_CANVAS_MAX=24;   // 방향 10 × (ZXing-JS 면 띠 하나 더) 가 한 화면에서 다 들어가게
+function zxCanvas(w,h){
+  const key=w+'x'+h; let c=zxCanvases.get(key);
+  if(c){ zxCanvases.delete(key); zxCanvases.set(key,c); return c; }   // 최근에 쓴 것을 맨 뒤로
+  while(zxCanvases.size>=ZX_CANVAS_MAX){ const [k0,c0]=zxCanvases.entries().next().value; c0.cv.width=c0.cv.height=0; zxCanvases.delete(k0); }
+  const cv=document.createElement('canvas'); cv.width=w; cv.height=h; c={cv,ctx:cv.getContext('2d',{willReadFrequently:true})}; zxCanvases.set(key,c);
+  return c;
+}
+// ── 그림자 보정 (2026-12-14 오후, 현장: "그림자가 살짝이라도 있으면 인식이 안 된다") ──
+// 그림자 경계가 바코드를 가로지르면 한쪽 종이가 다른 쪽 검은 칸만큼 어두워져, 한 줄을 한 문턱으로 나누는 인식기가 못 읽는다.
+// 줄마다 '종이 밝기'를 구해(가로로 win 칸 닫기 = 가장 밝은 값 → 가장 어두운 값, 칸보다 좁은 검은 줄은 메우고
+// 그림자 경계는 제자리에 둔다) 그것으로 나눠 고르게 편다. 칸이 아주 큰 바코드는 망가질 수 있어 원본으로 못 읽었을 때만 쓴다.
+function evenRows(img,win){
+  const {data,width:w,height:h}=img, out=new Uint8ClampedArray(w*h*4), row=new Float32Array(w), a=new Float32Array(w), b=new Float32Array(w);
+  const half=Math.max(1,win>>1);
+  // 길이 n 의 줄에서 반폭 half 안의 가장 큰(big=true)·작은 값 — 덩어리 단위로 미리 모아 O(n)
+  const slide=(src,dst,big)=>{
+    const n=w, L=2*half+1, pre=new Float32Array(n), suf=new Float32Array(n);
+    for(let i=0;i<n;i++){ const v=src[i]; pre[i]=(i%L===0)?v:(big?Math.max(pre[i-1],v):Math.min(pre[i-1],v)); }
+    for(let i=n-1;i>=0;i--){ const v=src[i]; suf[i]=(i===n-1||(i+1)%L===0)?v:(big?Math.max(suf[i+1],v):Math.min(suf[i+1],v)); }
+    for(let i=0;i<n;i++){ const lo=Math.max(0,i-half), hi=Math.min(n-1,i+half); const p=suf[lo], q=pre[hi]; dst[i]=big?Math.max(p,q):Math.min(p,q); }
+  };
+  for(let y=0;y<h;y++){
+    const o=y*w*4;
+    for(let x=0;x<w;x++){ const k=o+x*4; row[x]=(data[k]+2*data[k+1]+data[k+2])/4; }
+    slide(row,a,true); slide(a,b,false);
+    for(let x=0;x<w;x++){ const v=Math.min(255,row[x]*235/Math.max(16,b[x])), k=o+x*4; out[k]=out[k+1]=out[k+2]=v; out[k+3]=255; }
+  }
+  return typeof ImageData!=='undefined'?new ImageData(out,w,h):{data:out,width:w,height:h};
+}
+// ── 흐림 재기 (2026-12-14 오후) ──
+// 가운데 줄 몇 개에서 '줄무늬가 있는데(밝고 어두운 게 여러 번 바뀜) 경계가 퍼져 있나'를 본다.
+// 경계마다 가장 가파른 기울기(원본 화면 1픽셀당)를 재서 그 가운데값 ÷ 줄무늬 구간의 밝기 폭.
+// 또렷하면 0.3 넘게, 초점이 나가면 0.1 남짓. 바코드가 작게 찍혀도(멀어도) 경계 하나하나를 재므로 흐림으로 안 본다.
+// px = 캔버스 몇 칸이 원본 화면 1픽셀인지 (가로로 늘려 그렸으면 그만큼 기울기가 줄어 보이므로 곱해 되돌린다)
+function stripeBlur(img,px){
+  // 가운데 60% 만 본다 — 돌려 그린 캔버스의 귀퉁이는 흰 여백이다
+  const {data,width:w,height:h}=img, x0=Math.floor(w*0.2), n=Math.max(2,Math.ceil(w*0.8)-x0), rows=[];
+  const v=new Float32Array(n), cs=new Float64Array(n+1), win=Math.max(8,Math.round(w/50));
+  for(let i=0;i<9;i++){
+    const o=Math.round((h-1)*(0.2+0.6*i/8))*w*4;
+    for(let x=0;x<n;x++){ v[x]=data[o+(x0+x)*4+1]; cs[x+1]=cs[x]+v[x]; }
+    // 줄무늬 = 둘레 평균보다 밝았다 어두웠다(±8) 바뀐 곳. 바뀔 때마다 그 사이 가장 가파른 기울기를 모은다
+    let state=0, steep=0, first=-1, last=-1; const edges=[];
+    for(let x=0;x<n;x++){
+      if(x) steep=Math.max(steep,Math.abs(v[x]-v[x-1]));
+      const a=Math.max(0,x-win), b=Math.min(n,x+win+1), d=v[x]-(cs[b]-cs[a])/(b-a), t=d>8?1:d<-8?-1:0;
+      if(t&&t!==state){ if(state){ edges.push(steep); if(first<0) first=x; last=x; } state=t; steep=0; }
+    }
+    if(edges.length<16) continue;
+    const span=Float32Array.from(v.subarray(first,last+1)).sort(), range=span[Math.floor(span.length*0.95)]-span[Math.floor(span.length*0.05)];
+    if(range<50) continue;
+    edges.sort((a,b)=>a-b);
+    rows.push(edges[edges.length>>1]*px/range);
+  }
+  if(rows.length<2) return null;   // 줄무늬(바코드·글씨)가 없다
+  rows.sort((a,b)=>a-b);
+  return rows[rows.length>>1];
+}
+const BLUR_SHARP=0.14;
+// zxing-cpp 결과 고르기 — 같은 자리(가로·세로가 겹침)를 두 값으로 읽었으면 더 많은 줄에서 읽힌 것만 쓴다.
+// 줄 수가 같으면 둘 다 버린다(다음 틱에 다시 본다). 세로로 쌓인 다른 라벨은 세로 자리가 떨어져 있어 그대로 둔다.
+// 합성 시험(2026-12-14 오후): 그림자 보정 뒤 'B24z21100y5+QW77@1'(2줄)이 맞는 값 'B2412110045+QW77+1'(23줄)과 같이 나왔다.
+function pickZw(all){
+  const v=all.filter(x=>x.isValid&&x.text);
+  const box=x=>{ const p=x.position; return {x0:Math.min(p.topLeft.x,p.bottomLeft.x),x1:Math.max(p.topRight.x,p.bottomRight.x),
+    y0:Math.min(p.topLeft.y,p.topRight.y,p.bottomLeft.y,p.bottomRight.y),y1:Math.max(p.topLeft.y,p.topRight.y,p.bottomLeft.y,p.bottomRight.y)}; };
+  const same=(a,b)=>{ const A=box(a),B=box(b), ox=Math.min(A.x1,B.x1)-Math.max(A.x0,B.x0);
+    return ox>0.5*Math.min(A.x1-A.x0,B.x1-B.x0)&&Math.max(A.y0,B.y0)-Math.min(A.y1,B.y1)<=4; };
+  return v.filter(x=>!v.some(o=>o!==x&&o.text!==x.text&&same(x,o)&&(o.lineCount||0)>=(x.lineCount||0)));
+}
+
+// 보이는 영역 r 을 가운데 기준으로 deg 만큼 돌려(바코드가 가로로 눕게) 세로만 눌러 그리고 읽는다
+// extra: 이번 틱 첫 방향이면 — 원본으로 못 읽었을 때 그림자 보정으로 한 번 더 보고, 흐림도 잰다
+async function zxAt(r,deg,frac=1,extra=false){
+  const rad=deg*Math.PI/180, cos=Math.abs(Math.cos(rad)), sin=Math.abs(Math.sin(rad));
+  const L=r.w*cos+r.h*sin, S=r.w*sin+r.h*cos;
+  // zxing-cpp 는 한 칸이 2px 보다 작으면 못 읽는다 — 가로만 두 배로 늘려 넣으면 1.4px 도 읽힌다 (한 번 10ms 남짓, 2026-12-14)
+  const s=Math.min(1,2600/L), sx=zw?Math.min(2,4096/(L*s)):1, w=Math.round(L*s*sx), h=Math.max(8,Math.round(Math.min(S,L*0.75)*frac*s/ZX_SQUASH));
+  const {cv,ctx}=zxCanvas(w,h);
+  ctx.setTransform(1,0,0,1,0,0); ctx.fillStyle='#fff'; ctx.fillRect(0,0,w,h);
+  ctx.setTransform(1,0,0,1,w/2,h/2); ctx.scale(s*sx,s/ZX_SQUASH); ctx.rotate(-rad);
+  ctx.drawImage(video,r.x,r.y,r.w,r.h,-r.w/2,-r.h/2,r.w,r.h);
+  ctx.setTransform(1,0,0,1,0,0);
+  // 읽힌 자리(점들)를 원래 화면 좌표로 되돌려 가운데에서 먼 정도를 구한다 (연속 스캔용)
+  const toD=(X,Y)=>{ const u=(X-w/2)/(s*sx), v=(Y-h/2)*ZX_SQUASH/s, c0=Math.cos(rad), s0=Math.sin(rad);
+    return centerD(r.x+r.w/2+u*c0-v*s0, r.y+r.h/2+u*s0+v*c0, video.videoWidth, video.videoHeight); };
+  if(zw){
+    try{
+      const img=ctx.getImageData(0,0,w,h);
+      const all=await zw.readBarcodes(img,ZW_OPTS);
+      if(all.some(x=>!x.isValid&&(x.text||'').length>=8)) zxBadTick=true;
+      let res=pickZw(all);
+      if(!res.length&&extra){
+        // 그림자 보정 — 칸 4개(가장 굵은 검은 줄)보다 넓게: 캔버스 폭의 1/40
+        const again=await zw.readBarcodes(evenRows(img,Math.round(w/40)),ZW_OPTS);
+        res=pickZw(again);
+        if(res.length) shadowHits++;
+        else{ const sh=stripeBlur(img,s*sx); if(sh!==null&&sh<BLUR_SHARP) zxBlurTick=true; }
+      }
+      if(!res.length) return null;
+      const best=res.find(x=>x.text.includes('+'))||res[0];
+      let d=0.2;
+      try{ const q=best.position, P=[q.topLeft,q.topRight,q.bottomRight,q.bottomLeft]; d=toD(P.reduce((a,p)=>a+p.x,0)/4,P.reduce((a,p)=>a+p.y,0)/4); }catch(e){}
+      return {text:best.text,d};
+    }catch(e){ return null; }
+  }
+  const Z=window.ZXing;
+  try{
+    const ls=new Z.HTMLCanvasElementLuminanceSource(cv);
+    const res=zx.decode(new Z.BinaryBitmap(new Z.HybridBinarizer(ls)));
+    // 연속 스캔용 — 읽힌 자리(점들)를 원래 화면 좌표로 되돌려 가운데에서 먼 정도를 구한다
+    let d=0.2;
+    try{
+      const pts=(res.getResultPoints&&res.getResultPoints())||[];
+      if(pts.length){
+        d=toD(pts.reduce((a,p)=>a+p.getX(),0)/pts.length, pts.reduce((a,p)=>a+p.getY(),0)/pts.length);
+      }
+    }catch(e){}
+    return {text:res.getText(),d};
+  }catch(e){ return null; }   // 못 찾으면 NotFoundException — 정상
+}
+async function decodeZx(){
+  zxBadTick=false; zxBlurTick=false;
+  const r=visRegion(); if(!r) return null;
+  // 이번 틱에 볼 방향: 마지막으로 읽힌 방향 + 돌아가며 두 방향 (느린 폰은 하나)
+  const n=tickMs>250?1:2, list=[zxBest];
+  while(list.length<n+1){ const a=ZX_ANGLES[zxCursor++%ZX_ANGLES.length]; if(!list.includes(a)) list.push(a); }
+  let other=null;
+  for(const deg of list){
+    // 첫 방향(마지막으로 읽힌 방향)만 그림자 보정·흐림 재기 — 아주 느린 폰(한 틱 0.4초 넘게)은 건너뛴다
+    const hit=await zxAt(r,deg,1,deg===list[0]&&zw&&tickMs<400); if(!hit) continue;
+    // '+' 통합바코드면 바로. 아니면(수량·상품코드) 기억해 두고 남은 방향에서 통합바코드를 더 찾아본다
+    if(hit.text.includes('+')){ zxBest=deg; zxD=hit.d; return hit.text; }
+    // ZXing 은 가운데 줄부터 위아래로 훑다가 먼저 읽힌 것에서 멈춘다 — 바로 옆 짧은 수량 바코드가 먼저 걸리면
+    // 통합바코드를 놓친다. 같은 방향을 가운데 얇은 띠로 촘촘히 한 번 더 본다 (zxing-cpp 는 다 돌려 주므로 필요 없다)
+    const hit2=zw?null:await zxAt(r,deg,0.3);
+    if(hit2&&hit2.text.includes('+')){ zxBest=deg; zxD=hit2.d; return hit2.text; }
+    if(!other) other={...hit,deg};
+  }
+  if(other){ zxBest=other.deg; zxD=other.d; return other.text; }
+  return null;
+}
+let zxD=0.2, zxBadTick=false, zxBlurTick=false, shadowHits=0;
+
+// ── 자동 확대 + '조금 더 가까이' 안내 (앱 0.3.29 와 같은 규칙, 2026-12-14) ──
+// 큰 물류 회사들의 폰 스캔(상용 스캔 엔진)이 쓰는 방식: 바코드가 보이는데 작아서 못 읽으면 카메라가 스스로 당기고 다가가라고 알린다.
+// 신호 ② 적재존 실사에서 짧은 수량·상품코드만 0.5초 넘게 잡히고 통합바코드는 안 잡힘 ③ zxing-cpp 가 긴 바코드를 읽다 깨짐.
+// (앱의 신호 ① ML Kit 확대 제안은 웹에 없다.) 확대를 못 하는 브라우저(아이폰 사파리 등)는 안내만 띄운다.
+// ── 차분하게 (2026-12-14 오후, 앱 AutoZoom 과 같은 규칙) — "멀어질 때 확대·축소가 너무 움직여 오히려 스캔이 어렵다" ──
+// 예전(1214b): 신호 한 번에 바로 1.5배, 1.2초마다 또 1.5배(최대 3배), 4초 안 보이면 되돌림 — 단번에 튀고 되풀이됐다.
+// 지금: 신호가 끊김 없이(0.9초 안에 다음 신호) 1초 넘게 이어질 때만, 딱 한 번 처음 배율의 1.5배(최대 2.2배)로,
+// 0.3초 남짓에 걸쳐 천천히. 5초 동안 아무 바코드도 안 보여야 되돌리고, 되돌린 뒤 3초는 다시 안 당긴다.
+// 안내 글씨도 신호가 0.3초 넘게 이어질 때만.
+const HINT_SMALL='바코드가 작게 보여요 · 조금 더 가까이', HINT_UNI='긴 통합바코드를 가운데에 · 조금 더 가까이';
+const HINT_BLUR='흐려요 · 조금 떼고 잠깐 멈춰 주세요';
+const AZ_GAP=900, AZ_HINT_AFTER=300, AZ_ZOOM_AFTER=1000, AZ_IDLE=5000, AZ_STEP=0.08, AZ_MAX=2.2;
+const AZ={base:1,zoom:1,shown:1,max:1,inRun:false,runStart:0,runLast:0,zoomedAt:0,calmUntil:0,hintUntil:0,msg:'',ramp:null,
+  blurIn:false,blurStart:0,blurLast:0,blurUntil:0};
+let lastSeenAnyAt=0, shortOnlySince=0;
+function azReset(base,max){
+  if(AZ.ramp){ clearInterval(AZ.ramp); AZ.ramp=null; }
+  Object.assign(AZ,{base,zoom:base,shown:base,max,inRun:false,calmUntil:0,hintUntil:0,blurIn:false,blurUntil:0}); azHint();
+}
+function azApply(z){ const t=stream&&stream.getVideoTracks()[0]; if(t&&AZ.max>1) t.applyConstraints({advanced:[{zoom:z}]}).catch(()=>{}); }
+// 실제 배율을 가려는 배율 쪽으로 40ms 마다 0.08 씩 (한 번에 뛰면 화면이 튄다)
+function azRamp(){
+  if(AZ.ramp) return;
+  AZ.ramp=setInterval(()=>{
+    const d=AZ.zoom-AZ.shown;
+    if(Math.abs(d)<0.005||!running){ clearInterval(AZ.ramp); AZ.ramp=null; return; }
+    const st=AZ_STEP*camUnit;   // 트리플·듀얼 와이드는 배율 단위가 두 배 — 같은 빠르기로
+    AZ.shown=d>0?Math.min(AZ.zoom,AZ.shown+st):Math.max(AZ.zoom,AZ.shown-st);
+    azApply(AZ.shown);
+  },40);
+}
+function azSmall(msg){
+  const now=Date.now();
+  if(!AZ.inRun||now-AZ.runLast>AZ_GAP) AZ.runStart=now;
+  AZ.inRun=true; AZ.runLast=now;
+  const held=now-AZ.runStart;
+  if(held>=AZ_HINT_AFTER&&now>=AZ.blurUntil){ AZ.hintUntil=now+2000; AZ.msg=msg; azHint(); }   // 흐림 안내가 떠 있으면 그것이 먼저
+  if(held<AZ_ZOOM_AFTER||now<AZ.calmUntil||AZ.zoom>AZ.base+0.01) return;   // 한 번만 당긴다
+  const next=Math.min(AZ.max,AZ.base*1.5); if(next<=AZ.zoom+0.05) return;   // AZ.max 는 켤 때 AZ_MAX×카메라 단위로 막아 둔다
+  AZ.zoom=next; AZ.zoomedAt=now; azRamp(); camInfo();
+}
+// 흐림 — 1초 넘게 이어지면 "조금 떼고 잠깐 멈춰 주세요" (초점이 안 맞을 만큼 가깝거나 흔들림). 확대는 안 한다.
+// 바코드 없는 완만한 줄무늬(골판지 등)도 흐림으로 볼 수 있어 짧게 스친 것은 넘긴다
+function azBlur(){
+  const now=Date.now();
+  if(!AZ.blurIn||now-AZ.blurLast>AZ_GAP) AZ.blurStart=now;
+  AZ.blurIn=true; AZ.blurLast=now;
+  if(now-AZ.blurStart>=1000){ AZ.blurUntil=AZ.hintUntil=now+2000; AZ.msg=HINT_BLUR; azHint(); }
+}
+function azHint(){ const el=$('camHint'); if(!el) return; const on=running&&Date.now()<AZ.hintUntil; el.hidden=!on; if(on) el.textContent=AZ.msg; }
+function azIdle(){
+  const now=Date.now(); azHint();
+  if(AZ.zoom<=AZ.base+0.01||now-lastSeenAnyAt<AZ_IDLE||now-AZ.zoomedAt<AZ_IDLE) return;
+  AZ.zoom=AZ.base; AZ.calmUntil=now+3000; AZ.inRun=false; azRamp(); camInfo();
+}
+// 이번 틱에 읽힌 값들 — 마지막으로 본 시각, 신호 ②·③, 흐림
+function noteSeen(codes){
+  const list=codes.map(c=>String(c||'').trim()).filter(Boolean), now=Date.now();
+  if(list.length) lastSeenAnyAt=now;
+  const uni=list.some(c=>c.includes('+'));
+  if(zxBlurTick&&!uni) azBlur();
+  if(zxBadTick&&!uni) azSmall(HINT_SMALL);
+  if(tab==='audit'&&window.Audit&&Audit.ghostOpen&&Audit.ghostOpen()&&list.length&&!uni){
+    if(!shortOnlySince) shortOnlySince=now; else if(now-shortOnlySince>=500) azSmall(HINT_UNI);
+  }else shortOnlySince=0;
+}
+
+// 연속 스캔 한 틱 — 후보를 모두 모아 가운데 것을 고른다. 딜레이 안이면 인식 자체를 건너뛴다(배터리)
+async function tickDelay(){
+  if(Date.now()-lastAt<Audit.scanSetting().delayMs) return;
+  const cands=[];
+  if(detector){
+    const {src,r}=detSource();
+    const found=(await detector.detect(src))||[];
+    const vw=video.videoWidth||1, vh=video.videoHeight||1;
+    found.forEach(f=>{ const b=f.boundingBox||{x:0,y:0,width:r.w,height:r.h}; cands.push({code:f.rawValue,d:centerD(r.x+b.x+b.width/2,r.y+b.y+b.height/2,vw,vh)}); });
+    // zxing-cpp 면 매 틱 같이 본다 — 크롬 인식기가 통합바코드를 놓치거나 엉뚱하게 읽는 것을 바로잡는다 (앱 0.3.28 과 같은 규칙).
+    // ZXing-JS 뿐이면 예전처럼 크롬이 통합바코드를 못 잡은 틱만 (무거워서)
+    const detUni=cands.some(c=>String(c.code).includes('+'));
+    if(zw||(zx&&!detUni&&(found.length||++zxTurn%2===0))){
+      const t=await decodeZx();
+      if(t){
+        // 둘 다 통합바코드를 읽었는데 값이 다르면 zxing 을 믿는다
+        if(t.includes('+')) for(let i=cands.length-1;i>=0;i--) if(String(cands[i].code).includes('+')&&String(cands[i].code).trim()!==t.trim()) cands.splice(i,1);
+        cands.push({code:t,d:zxD});
+      }
+    }
+  }else if(zxReady()){
+    const t=await decodeZx(); if(t) cands.push({code:t,d:zxD});
+  }
+  noteSeen(cands.map(c=>c.code));
+  onDecodedDelay(cands);
+}
+
+async function tick(){
+  if(!running) return;
+  const t0=performance.now();
+  zxBadTick=false; zxBlurTick=false;   // 이번 틱 신호 (decodeZx 를 안 부르는 틱도 지난 값이 남지 않게)
+  try{
+    if(video.readyState>=2){
+      if(delayMode()) await tickDelay();
+      else if(detector){
+        const found=(await detector.detect(detSource().src))||[];
+        // 라벨 한 장에 상품코드·수량·통합바코드가 같이 있다 — '+' 가 있는 통합바코드를 우선한다
+        const uni=found.find(f=>String(f.rawValue).includes('+'));
+        // 크롬 인식기가 긴 통합바코드(233칸)를 놓쳐서 안드로이드 웹판에서 안 읽혔다 (2026-11-30) — ZXing 으로 한 번 더 본다.
+        // zxing-cpp 면 매 틱 같이 보고, 둘 다 통합바코드를 읽었는데 값이 다르면 zxing 을 믿는다 (앱 0.3.28 과 같은 규칙, 2026-12-14).
+        // ZXing-JS 뿐이면 예전처럼 크롬이 통합바코드를 못 잡은 틱만, 아무것도 못 잡은 틱은 한 번 걸러 (폰 부담).
+        const text=(zw||(zx&&!uni&&(found.length||++zxTurn%2===0)))?await decodeZx():null;
+        noteSeen(found.map(f=>f.rawValue).concat(text?[text]:[]));
+        if(text&&text.includes('+')) onDecoded(text);
+        else if(uni) onDecoded(uni.rawValue);
+        else if(found.length) onDecoded(found[0].rawValue);
+        else if(text) onDecoded(text);
+      }else if(zxReady()){
+        const text=await decodeZx();
+        noteSeen(text?[text]:[]);
+        if(text) onDecoded(text);
+      }
+    }
+  }catch(e){}
+  const dt=performance.now()-t0; tickMs=tickMs?tickMs*0.8+dt*0.2:dt;
+  if(++tickN%8===0) camInfo();
+  azIdle();
+  if(running) loopTimer=setTimeout(tick,SCAN_INTERVAL_MS);
+}
+
+// ── 어느 후면 카메라로 찍나 (2026-12-15, 현장: "아직도 아이폰은 제대로 안 된다") ──
+// 아이폰 사파리는 iOS 16.4 부터 후면 카메라가 여럿 보인다: 일반(후면 카메라)·초광각·망원 + 렌즈를 알아서 바꾸는 가상 카메라
+// (트리플·듀얼 와이드 — 확대 1 = 초광각, 2 = 일반 1배. WebKit 버그 252560·253186). 기본(environment)으로 가상 카메라가 잡히면
+// 초광각 화각으로 찍혀 바코드 한 칸이 절반 픽셀이 된다. 일반 카메라는 Pro 기종에서 15cm 남짓 안쪽은 초점을 못 잡는다.
+// 가상 카메라는 iOS 17 부터 가까우면 스스로 초광각(접사)으로 바꿔 초점을 잡는다(WebKit 262416) — 확대를 걸 수 있으면 그것을
+// 일반 1.4배로 당겨 쓰고, 확대를 못 걸면 일반 카메라를 쓴다. 이름은 언어마다 다르다(영어 'Back Triple Camera', 한국어 이름은
+// 실폰으로 아직 못 봄) — 이름으로 못 알아보면 그냥 기본 카메라이고, ▾ 메뉴 '카메라 고르기'로 직접 고를 수 있다(이 폰에 기억).
+const CAM_KEY='scan_cam';
+const IS_APPLE=/iPhone|iPad|iPod/.test(navigator.userAgent)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1);
+const RX_FRONT=/front|전면|facetime/i, RX_VIRT_UW=/triple|dual\s*wide|트리플|듀얼\s*와이드/i, RX_UW=/ultra\s*wide|초광각/i,
+  RX_TELE=/tele|망원/i, RX_DUAL=/dual|듀얼/i;
+let camLabel='', camUnit=1, camZoomInfo='', camBack=[], camAuto='', camNoVirt=false;
+function camPref(){ try{ return localStorage.getItem(CAM_KEY)||''; }catch(e){ return ''; } }
+function camPrefSet(id){ try{ if(id) localStorage.setItem(CAM_KEY,id); else localStorage.removeItem(CAM_KEY); }catch(e){} }
+function camUnitOf(label){ return RX_VIRT_UW.test(label)?2:1; }
+function camShort(label){ return RX_VIRT_UW.test(label)?(/triple|트리플/i.test(label)?'트리플':'듀얼와이드'):RX_UW.test(label)?'초광각':RX_TELE.test(label)?'망원':''; }
+function openCam(id){
+  const v={width:{ideal:2560},height:{ideal:1440}};   // 통합바코드는 233칸이라 720p 로는 안 읽힌다 (2026-11-30)
+  if(id) v.deviceId={exact:id}; else v.facingMode={ideal:'environment'};
+  return navigator.mediaDevices.getUserMedia({audio:false,video:v});
+}
+async function listBack(){
+  try{ const all=await navigator.mediaDevices.enumerateDevices(); camBack=all.filter(d=>d.kind==='videoinput'&&!RX_FRONT.test(d.label||'')); }
+  catch(e){ camBack=[]; }
+  return camBack;
+}
+const trackOf=s=>s&&s.getVideoTracks()[0];
+const camHasZoom=s=>{ try{ const t=trackOf(s); return !!(t.getCapabilities&&t.getCapabilities().zoom); }catch(e){ return false; } };
+const camIdOf=s=>{ try{ return trackOf(s).getSettings().deviceId||''; }catch(e){ return ''; } };
+// 카메라를 바꿔 연다. 사파리는 닫자마자 다른 카메라를 열면 실패하거나 검은 화면이 될 때가 있어 잠깐 쉬고 연다.
+// 바꾸다 실패하면 기본 카메라로 열고, 이 페이지에서는 더 바꾸지 않는다 (켤 때마다 실패를 되풀이하지 않게)
+const camSleep=ms=>new Promise(r=>setTimeout(r,ms));
+let camSwapFail=false;
+async function swapCam(s,id){
+  s.getTracks().forEach(t=>t.stop());
+  await camSleep(150);
+  try{ return await openCam(id); }
+  catch(e){ camSwapFail=true; await camSleep(150); return await openCam(null); }
+}
+// 자동(직접 고른 게 없을 때) — 아이폰만 고른다. 안드로이드 크롬은 기본(environment)이 이미 일반 카메라다
+// 고른 결과는 이 폰에 적어 두고 다음에 페이지를 열 때 바로 그것을 연다 (홈 화면 앱은 열 때마다 새 페이지라 매번 두 번 여닫게 된다)
+const CAM_AUTO_KEY='scan_cam_auto', CAM_NOVIRT_KEY='scan_cam_novirt';
+function camAutoClear(all){ camAuto=''; if(all) camNoVirt=false; try{ localStorage.removeItem(CAM_AUTO_KEY); if(all) localStorage.removeItem(CAM_NOVIRT_KEY); }catch(e){} }
+try{ camAuto=localStorage.getItem(CAM_AUTO_KEY)||''; camNoVirt=localStorage.getItem(CAM_NOVIRT_KEY)==='1'; }catch(e){}
+async function pickCam(s,pref){
+  const list=await listBack();
+  if(pref||!IS_APPLE||!list.length) return s;
+  const virt=list.find(d=>/triple|트리플/i.test(d.label))||list.find(d=>RX_VIRT_UW.test(d.label));
+  const wide=list.find(d=>d.label&&!RX_VIRT_UW.test(d.label)&&!RX_UW.test(d.label)&&!RX_TELE.test(d.label)&&!RX_DUAL.test(d.label));
+  if(virt&&!camNoVirt&&!camSwapFail&&camIdOf(s)!==virt.deviceId) s=await swapCam(s,virt.deviceId);
+  // 가상 카메라인데 확대를 못 걸면 초광각 화각으로 찍힌다 — 일반 카메라로 (이 폰에 적어 두고 다시 안 해 본다)
+  if(RX_VIRT_UW.test((trackOf(s)||{}).label||'')&&!camHasZoom(s)){
+    camNoVirt=true; try{ localStorage.setItem(CAM_NOVIRT_KEY,'1'); }catch(e){}
+    if(wide&&!camSwapFail) s=await swapCam(s,wide.deviceId);
+  }
+  camAuto=camIdOf(s); try{ if(camAuto) localStorage.setItem(CAM_AUTO_KEY,camAuto); }catch(e){}
+  return s;
+}
+function camPickSub(){ const n=camShort(camLabel)||(camLabel?'일반':''); $('camPickSub').textContent=(camPref()?'직접 고름':'자동')+(n?` · ${n}`:''); }
+// ▾ 메뉴 '카메라 고르기' — 후면 카메라 목록 + 지금 카메라 정보(현장에서 사진 찍어 보내 달라고 할 때 쓰는 내용)
+async function camPickDialog(){
+  if(!navigator.mediaDevices||!window.Audit||!Audit.modal) return;
+  const E=Audit.esc, list=await listBack(), pref=camPref();
+  const t=trackOf(stream), st=(t&&t.getSettings)?t.getSettings():{}, caps=(t&&t.getCapabilities)?t.getCapabilities():{};
+  const opt=(id,name,sub)=>`<button type="button" class="opt${id===pref?' on':''}" data-cam="${E(id)}"><span style="flex:1">${E(name)}${sub?`<span class="sub">${E(sub)}</span>`:''}</span></button>`;
+  const named=list.filter(d=>d.label);
+  const body=opt('','자동 (추천)',IS_APPLE?'트리플·듀얼 와이드 카메라를 일반 1.4배로 — 가까이 대도 초점 (확대가 안 되면 일반 카메라)':'기본 후면 카메라')
+    +(named.length?named.map(d=>opt(d.deviceId,d.label,camShort(d.label))).join(''):`<div style="font-size:13px;color:var(--a-sub)">카메라를 한 번 켜야 목록이 보입니다.</div>`)
+    +(running?`<div style="font-size:12px;color:var(--a-sub);margin-top:6px">지금: ${E(camLabel||'?')} · ${E((st.width||'?')+'×'+(st.height||'?'))}
+확대 가능 ${E(camZoomInfo)} · 지금 ${E(st.zoom!=null?st.zoom:AZ.zoom)}${camUnit>1?' (2 = 일반 1배)':''}
+초점 ${E((caps.focusMode||[]).join(',')||'정보 없음')} · 플래시 ${caps.torch?'됨':'안 됨'} · ${E(WEB_BUILD)}</div>`:'');
+  Audit.modal('카메라 고르기',body,[{label:'닫기',cls:'a-tbtn'}],(back,shut)=>{
+    back.querySelectorAll('[data-cam]').forEach(b=>b.addEventListener('click',()=>{
+      camPrefSet(b.dataset.cam); camAutoClear(true); camSwapFail=false; shut();
+      stopCamera(); camOn[tab]=true; startCamera();
+    }));
+  });
+}
+
+async function startCamera(){
+  if(running||starting) return;
+  if(!wantCam()){ if(!document.hidden&&!camOn[tab]) camOffOverlay(); return; }
+  starting=true;
+  try{ await startCameraInner(); }finally{ starting=false; }
+  if(running&&!wantCam()) stopCamera();   // 켜는 사이 탭을 바꿨거나 카메라 끄기를 눌렀으면
+}
+let starting=false;
+async function startCameraInner(){
+  if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){
+    overlay('이 브라우저에서는 카메라를 쓸 수 없습니다. 아래 칸에 바코드를 직접 입력해 주세요.',false); return;
+  }
+  overlay('카메라를 켜는 중…',false);
+  const pref=camPref(), first=pref||camAuto;
+  try{
+    try{ stream=await openCam(first||null); }
+    catch(e){ if(!first||e.name==='NotAllowedError') throw e; camAutoClear(false); if(pref) camPrefSet(''); stream=await openCam(null); }   // 고른 카메라가 없어졌으면 자동으로
+    stream=await pickCam(stream,pref);
+  }catch(e){
+    let msg='카메라를 열 수 없습니다.';
+    if(e.name==='NotAllowedError') msg='카메라 권한이 필요합니다. 아래 버튼을 누르고 "허용"을 눌러 주세요.\n(계속 막혀 있으면 설정 → Safari → 카메라 → 허용)';
+    else if(e.name==='NotFoundError') msg='카메라를 찾을 수 없습니다. 아래 칸에 직접 입력해 주세요.';
+    else if(e.name==='NotReadableError') msg='카메라를 다른 앱이 쓰고 있습니다. 그 앱을 닫고 다시 눌러 주세요.';
+    overlay(msg,e.name!=='NotFoundError'); return;
+  }
+  if(!wantCam()){ stream.getTracks().forEach(t=>t.stop()); stream=null; return; }   // 그 사이 화면을 벗어났으면
+  video.srcObject=stream;
+  try{ const p=video.play(); if(p&&p.catch) p.catch(()=>{}); }catch(e){}
+
+  const track=stream.getVideoTracks()[0];
+  const caps=(track&&track.getCapabilities)?track.getCapabilities():{};
+  camLabel=(track&&track.label)||''; camUnit=caps.zoom?camUnitOf(camLabel):1;
+  if(caps.zoom){
+    // 앱과 같이 일반 카메라의 1.4배. 아이폰 트리플·듀얼 와이드는 확대 1 이 초광각이라 일반 1배가 2 다 — 그래서 2.8 (2026-12-15)
+    // (예전엔 여기에도 1.4 를 걸어 일반 카메라의 0.7배로 찍혔다 = 바코드가 반쯤 작게)
+    const lo=caps.zoom.min||1, hi=caps.zoom.max||lo, z=Math.min(Math.max(1.4*camUnit,lo),hi);
+    track.applyConstraints({advanced:[{zoom:z}]}).catch(()=>{});
+    azReset(z,Math.max(z,Math.min(hi,AZ_MAX*camUnit))); setViewZoom(1);
+  }else{ azReset(1,1); setViewZoom(VIEW_ZOOM_NOCAM); }   // 확대를 못 하면 화면만 키우고 안내만
+  camZoomInfo=caps.zoom?`${caps.zoom.min}~${caps.zoom.max}`:'없음';
+  lastSeenAnyAt=0; shortOnlySince=0; camPickSub();
+  if((caps.focusMode||[]).includes('continuous')) track.applyConstraints({advanced:[{focusMode:'continuous'}]}).catch(()=>{});
+  $('torch').hidden=!caps.torch; $('chipTorch').hidden=!caps.torch; torchOn=false; torchLabel();
+
+  if(!detector) detector=await makeDetector();
+  loadZw();   // 기다리지 않는다 — 준비되면 그때부터 zxing-cpp 로 (그 전엔 ZXing-JS)
+  if(!zx){   // 크롬 인식기가 있어도 통합바코드 보조로 ZXing 을 같이 쓴다
+    if(!window.ZXing&&!detector) await new Promise(r=>{ const s=document.querySelector('script[src*="zxing"]'); s.addEventListener('load',r,{once:true}); setTimeout(r,5000); });
+    if(window.ZXing) zx=makeZx();
+  }
+  try{   // 실제로 받은 카메라 크기 — 통합바코드는 짧은 변이 1080 이상이어야 잘 읽힌다
+    const st=track.getSettings?track.getSettings():{};
+    camInfoBase=`${WEB_BUILD} · ${st.width||'?'}×${st.height||'?'}`; camInfo();
+  }catch(e){}
+  if(!detector&&!zx&&!zw){ overlay('바코드 인식기를 불러오지 못했습니다. 새로고침하거나 아래 칸에 직접 입력해 주세요.',true); stopCamera(); return; }
+  running=true; tickMs=0; overlay(null,false); $('camChips').hidden=tab!=='audit';
+  if(tab==='audit') Audit.render();   // 카메라 켠 화면(위에 붙는 칸)으로
+  tick();
+}
+
+function stopCamera(){
+  const was=running;
+  running=false;
+  if(loopTimer){ clearTimeout(loopTimer); loopTimer=null; }
+  if(stream){ stream.getTracks().forEach(t=>t.stop()); stream=null; }
+  video.srcObject=null; $('camChips').hidden=true; torchOn=false; torchLabel(); AZ.hintUntil=AZ.blurUntil=0; azHint();
+  if(AZ.ramp){ clearInterval(AZ.ramp); AZ.ramp=null; }
+  if(was&&tab==='audit') Audit.render();
+}
+
+// 카메라 왼쪽 위 작은 글씨 — 실사 탭이 연속 스캔이면 간격도 보인다 (작업자가 지금 방식을 알 수 있게)
+let camInfoBase='';
+function camInfo(){ const d=delayMode()?` · 연속 ${(Audit.scanSetting().delayMs/1000).toFixed(1)}초`:''; const t=running&&tickMs?` · ${Math.round(tickMs)}ms`:''; if(!camInfoBase) return; const e=` · ${detector?'크롬+':''}${zw?'zxing-cpp':'ZXing'}`; const z=AZ.zoom>AZ.base+0.01?` · 확대 ${(AZ.zoom/camUnit).toFixed(1)}×`:viewZoom>1?` · 화면 ${viewZoom}×`:''; const c=camShort(camLabel)?` · ${camShort(camLabel)}`:''; $('camInfo').textContent=camInfoBase+c+e+z+t+d; }
+function torchLabel(){ const t=torchOn?'플래시 끄기':'플래시 켜기'; $('torch').textContent=t; $('chipTorch').textContent=t; }
+function toggleTorch(){
+  const track=stream&&stream.getVideoTracks()[0]; if(!track) return;
+  torchOn=!torchOn;
+  track.applyConstraints({advanced:[{torch:torchOn}]}).catch(()=>{ torchOn=false; torchLabel(); });
+  torchLabel();
+}
+$('torch').addEventListener('click',toggleTorch);
+$('chipTorch').addEventListener('click',toggleTorch);
+// 카메라 창 크게 — 세로로 붙은 통합바코드는 낮은 창 안에 다 넣으려면 폰을 멀리 들어야 해서 너무 작게 찍혔다 (2026-12-11)
+function camBigLabel(){ $('chipBig').textContent=document.body.classList.contains('cam-big')?'창 작게':'창 크게'; }
+$('chipBig').addEventListener('click',()=>{ document.body.classList.toggle('cam-big'); camBigLabel(); });
+$('chipOff').addEventListener('click',()=>{ camOn[tab]=false; stopCamera(); camOffOverlay(); });
+$('camStart').addEventListener('click',()=>{ camOn[tab]=true; unlockAudio(); startCamera(); });
+
+// 화면을 벗어나면 카메라를 놓는다(배터리·표시등). 돌아오면 다시 켠다
+document.addEventListener('visibilitychange',()=>{
+  if(document.hidden){ stopCamera(); }
+  else { startCamera(); refreshDbInfoIfStale(); if(tab==='audit') Audit.activate(); }
+});
+
+function setTab(t){
+  if(t!==tab||!setTab.done){
+    stopCamera(); lastCode=''; lastAt=0;
+    tab=t; setTab.done=true;
+    try{ localStorage.setItem('web_tab',t); }catch(e){}
+  }
+  document.querySelectorAll('.menu-i[data-tab]').forEach(b=>b.classList.toggle('on',b.dataset.tab===t));
+  $('designMenu').hidden=t!=='audit';
+  $('modeChip').textContent=t==='audit'?'실사':'스캔';
+  $('scanTab').hidden=t!=='scan'; $('auditTab').hidden=t!=='audit';
+  document.body.classList.toggle('audit',t==='audit');
+  document.querySelector('meta[name=theme-color]').content=t==='audit'?'#F4F6F9':'#ffffff';
+  // 카메라를 지금 탭 자리로 옮긴다
+  const slot=t==='audit'?$('aCamSlot'):$('scanCamSlot');
+  if(slot&&$('cam').parentNode!==slot) slot.appendChild($('cam'));
+  if(t==='audit') Audit.activate(); else { Audit.deactivate(); document.body.style.paddingBottom=''; }
+  startCamera();
+}
+// 작업 선택 메뉴 (앱과 같은 자리·같은 모양)
+function menuOpen(on){ $('menu').hidden=!on; $('menuBtn').setAttribute('aria-expanded',on?'true':'false'); }
+$('menuBtn').addEventListener('click',e=>{ e.stopPropagation(); menuOpen($('menu').hidden); });
+document.querySelectorAll('.menu-i[data-tab]').forEach(b=>b.addEventListener('click',()=>{ menuOpen(false); unlockAudio(); setTab(b.dataset.tab); }));
+// 실사 화면 스타일 A/B — 바로 적용 (실사 데이터·진행·입력·필터는 그대로)
+function markDesign(d){ document.querySelectorAll('.menu-d').forEach(b=>{ const on=b.dataset.design===d; b.classList.toggle('on',on); b.setAttribute('aria-checked',on?'true':'false'); }); }
+document.querySelectorAll('.menu-d').forEach(b=>b.addEventListener('click',()=>{ menuOpen(false); Audit.setDesign(b.dataset.design); }));
+document.addEventListener('click',e=>{ if(!$('menu').hidden&&!e.target.closest('.menu-wrap')) menuOpen(false); });
+document.addEventListener('keydown',e=>{ if(e.key==='Escape') menuOpen(false); });
+$('scanSetBtn').addEventListener('click',()=>{ menuOpen(false); Audit.scanDialog(); });
+$('camPickBtn').addEventListener('click',()=>{ menuOpen(false); camPickDialog(); });
+// 오른쪽 이름을 누르면 계정 창 (로그아웃)
+$('who').addEventListener('click',()=>Audit.account());
+
+Audit.init({
+  audioCtx:()=>audioCtx,
+  dbUpdatedAt:()=>curDbAt,
+  isActive:()=>tab==='audit',
+  camLive:()=>running&&tab==='audit',
+  // 로그인했을 때만 — 작업자 이름을 등록했으면 그 이름 (공용 계정 이름 대신, 앱과 같게)
+  onDesign:markDesign,
+  // 관리자가 스캔 방식을 바꾸거나 서버에서 새 값을 읽으면 — 메뉴 설명·카메라 글씨를 맞춘다
+  onScanSetting:()=>{ $('scanSetSub').textContent=Audit.scanLabel(); camInfo(); },
+  onWho:name=>{ const w=$('who'); w.hidden=!name; w.textContent=name||''; },
+  // 로그인·로그아웃·이름 등록이 바뀌면 실사 카메라를 다시 맞춘다
+  onAuthChange:()=>{ if(tab!=='audit') return; if(Audit.needsLogin()) stopCamera(); else { const s=$('aCamSlot'); if(s&&$('cam').parentNode!==s) s.appendChild($('cam')); startCamera(); } },
+});
+let dbCheckedAt=0;
+function refreshDbInfoIfStale(){ if(Date.now()-dbCheckedAt>10*60*1000){ dbCheckedAt=Date.now(); refreshDbInfo(); } }
+
+$('manual').addEventListener('submit',e=>{
+  e.preventDefault();
+  const input=$('manualInput'); const v=input.value.replace(/\s+/g,'');
+  input.value=''; if(v) scanLookup(v);
+});
+$('manualInput').addEventListener('input',e=>{ const v=e.target.value.replace(/\s+/g,''); if(v!==e.target.value) e.target.value=v; });
+$('dbinfo').addEventListener('click',()=>{ dbCheckedAt=Date.now(); refreshDbInfo(); });
+
+// 시작
+try{ showDbInfo(localStorage.getItem('db_updated_at')||'',localStorage.getItem('sheet_synced_at')||''); }catch(e){}
+refreshDbInfoIfStale();
+markDesign(Audit.design()); $('scanSetSub').textContent=Audit.scanLabel();
+setTab(tab);
+</script>
+</body>
+</html>
